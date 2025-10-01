@@ -1,0 +1,400 @@
+import bpy
+import os
+import re
+import sys
+import math
+from mathutils import Matrix, Vector
+
+# ========= Tenta usar Pillow; se não houver, apenas pula o redimensionamento =========
+PIL_AVAILABLE = True
+try:
+    from PIL import Image
+except Exception:
+    PIL_AVAILABLE = False
+    print("⚠️ Pillow (PIL) não encontrado. As imagens NÃO serão redimensionadas para 1000x1000.")
+
+# =========================
+# CONFIGURAÇÕES
+# =========================
+render_path_temp = r"C:\Users\User\Desktop\Renders\TEMP"
+output_base_folder = r"C:\Users\User\Desktop\Renders\Redimensionadas"
+os.makedirs(render_path_temp, exist_ok=True)
+os.makedirs(output_base_folder, exist_ok=True)
+
+# Objetos que NÃO devem rotacionar (nomes exatos)
+EXCLUDE_ROTATION_NAMES = {"Background"}
+
+# Pivô padrão do giro: True = 3D Cursor; False = Mediana do grupo
+USE_CURSOR_PIVOT_DEFAULT = True
+
+# =========================
+# PADRÕES DE NOMES
+# =========================
+# Materiais: "PAL_ID.OBJ_ID - NomeDaCor"  ex: 2.1 - Azul
+material_pattern = re.compile(r"^(\d+)\.(\d+)\s*-\s*(.+)$")
+# Objetos: "OBJ_ID - NomeDoObjeto"       ex: 1 - Corpo
+object_pattern = re.compile(r"^(\d+)\s*-\s*")
+
+# =========================
+# COLETA DE PALETAS/MATERIAIS
+# =========================
+paletas = {}       # { paleta_id(str): { obj_id(str): material } }
+nomes_cores = {}   # { paleta_id(str): [lista de nomes de cor da paleta] }
+
+for mat in bpy.data.materials:
+    m = material_pattern.match(mat.name)
+    if m:
+        paleta_id, obj_id, cor_nome = m.groups()
+        paletas.setdefault(paleta_id, {})[obj_id] = mat
+        nomes_cores.setdefault(paleta_id, [])
+        nome = cor_nome.strip()
+        if nome not in nomes_cores[paleta_id]:
+            nomes_cores[paleta_id].append(nome)
+
+# =========================
+# COLETA DE OBJETOS E CÂMERAS
+# =========================
+objetos_por_id = {}  # { obj_id(str): [objetos] }
+for obj in bpy.data.objects:
+    mo = object_pattern.match(obj.name)
+    if mo:
+        obj_id = mo.group(1)
+        objetos_por_id.setdefault(obj_id, []).append(obj)
+
+# Câmeras que começam com "Cam"
+cameras = [obj for obj in bpy.data.objects if obj.type == 'CAMERA' and obj.name.startswith("Cam")]
+
+# =========================
+# HELPERS
+# =========================
+def exibir_paletas_encontradas():
+    print("=" * 40)
+    print(f"🔍 {len(paletas)} paleta(s) encontrada(s):")
+    for pid in sorted(paletas.keys(), key=lambda x: int(x)):
+        cores = nomes_cores.get(pid, [])
+        print(f"  ➤ Paleta {pid}: {', '.join(cores) if cores else '(sem nomes de cor)'}")
+    print("=" * 40)
+
+def interpretar_lista_ou_intervalo(texto):
+    """
+    Aceita:
+      - 'cam' (modo câmeras)
+      - '3' (uma paleta)
+      - '1-5' (intervalo)
+      - '1,3,5' (lista)
+    Retorna: "cam" ou lista de strings com ids de paleta
+    """
+    t = texto.strip().lower()
+    if t == "cam":
+        return "cam"
+    if "-" in t:
+        ini, fim = t.split("-")
+        return [str(i) for i in range(int(ini), int(fim) + 1)]
+    if "," in t:
+        return [p.strip() for p in t.split(",") if p.strip()]
+    return [t]
+
+def interpretar_bool(texto):
+    return texto.strip().lower() in {"sim", "yes", "true", "s", "y", "1"}
+
+def parse_resolucao(texto, default=(2500, 2500)):
+    """
+    Aceita '2500x2500' ou '2500X2500' e retorna (x, y).
+    """
+    m = re.match(r"^\s*(\d+)\s*[xX]\s*(\d+)\s*$", texto)
+    if not m:
+        return default
+    return int(m.group(1)), int(m.group(2))
+
+def sanitizar_nome_pasta(nome: str) -> str:
+    for ch in '<>:"/\\|?*':
+        nome = nome.replace(ch, "_")
+    return nome
+
+def aplicar_materiais_da_paleta(paleta_id: str):
+    materiais = paletas.get(paleta_id, {})
+    for obj_id, objs in objetos_por_id.items():
+        mat = materiais.get(obj_id)
+        if not mat:
+            continue
+        for obj in objs:
+            if obj.type == 'MESH':
+                if len(obj.data.materials) == 0:
+                    obj.data.materials.append(mat)
+                else:
+                    obj.data.materials[0] = mat
+
+def redimensionar_para_1000(img_path: str, destino_dir: str, novo_nome: str = None):
+    if not PIL_AVAILABLE:
+        return
+    try:
+        with Image.open(img_path) as img:
+            img_resized = img.resize((1000, 1000), Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS)
+            base = os.path.basename(img_path)
+            nome = novo_nome if novo_nome else base
+            root, ext = os.path.splitext(nome)
+            out = os.path.join(destino_dir, f"{root}_1000x1000{ext}")
+            img_resized.save(out)
+    except Exception as e:
+        print(f"⚠️ Erro ao redimensionar '{img_path}': {e}")
+
+# =========================
+# Rotação (grupo), eixo Z global
+# =========================
+def capturar_matrizes(objetos):
+    return {o.name: o.matrix_world.copy() for o in objetos}
+
+def restaurar_matrizes(objetos, mats):
+    for o in objetos:
+        m = mats.get(o.name)
+        if m is not None:
+            o.matrix_world = m
+
+def centro_dos_objetos(objetos):
+    if not objetos:
+        return Vector((0.0, 0.0, 0.0))
+    soma = Vector((0.0, 0.0, 0.0))
+    for o in objetos:
+        soma += o.matrix_world.translation
+    return soma / len(objetos)
+
+def get_cursor_world(context=None):
+    if context is None:
+        context = bpy.context
+    # 2.80+ usa scene.cursor.location; 2.79 usa scene.cursor_location
+    try:
+        loc = context.scene.cursor.location
+    except AttributeError:
+        loc = context.scene.cursor_location
+    return Vector(loc)
+
+def rotacionar_grupo_mundo_Z(objetos, delta_graus, pivot=None):
+    """
+    Gira TODOS os objetos ao redor do pivô (média das origens por padrão) no eixo Z GLOBAL,
+    replicando 'A' + 'R' + 'Z' (com pivot Mediana) ou 3D Cursor se pivot for dado.
+    """
+    if not objetos or abs(delta_graus) < 1e-9:
+        return
+    if pivot is None:
+        pivot = centro_dos_objetos(objetos)
+
+    R = Matrix.Rotation(math.radians(delta_graus), 4, 'Z')
+    T_neg = Matrix.Translation(-pivot)
+    T_pos = Matrix.Translation(pivot)
+    M = T_pos @ R @ T_neg
+
+    for o in objetos:
+        o.matrix_world = M @ o.matrix_world
+
+# =========================
+# Render com rotação (objetos, nunca a câmera)
+# =========================
+def rotacionar_e_renderizar(scene, objetos_alvo, cam, paleta_id, base_name, angles_deg, render_width, render_height, use_cursor_pivot=False):
+    """
+    Renderiza na posição atual e em rotações cumulativas (em graus) dos OBJETOS (nunca da câmera).
+    A rotação é em Z GLOBAL sobre:
+      - 3D Cursor (use_cursor_pivot=True), ou
+      - Mediana do grupo (use_cursor_pivot=False).
+    angles_deg: sequência de ângulos absolutos após 0 (ex: [135, 225])
+    """
+    scene.render.resolution_x = render_width
+    scene.render.resolution_y = render_height
+    scene.render.resolution_percentage = 100
+
+    angles_seq = [0] + list(angles_deg)
+
+    mats_iniciais = capturar_matrizes(objetos_alvo)
+    pivot = get_cursor_world() if use_cursor_pivot else centro_dos_objetos(objetos_alvo)
+
+    atual = 0.0
+    for ang in angles_seq:
+        delta = float(ang) - float(atual)
+        if abs(delta) > 1e-8 and objetos_alvo:
+            rotacionar_grupo_mundo_Z(objetos_alvo, delta, pivot=pivot)
+            atual = float(ang)
+            try:
+                bpy.context.view_layer.update()
+            except Exception:
+                pass
+
+        scene.camera = cam  # apenas define a câmera ativa; não mexe na câmera
+        ang_str = f"{int(round(ang)):03d}"
+        fname = f"{base_name}_{ang_str}.png"
+        full = os.path.join(render_path_temp, fname)
+        scene.render.filepath = full
+        bpy.ops.render.render(write_still=True)
+
+    restaurar_matrizes(objetos_alvo, mats_iniciais)
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+
+# =========================
+# RENDER PRINCIPAL
+# =========================
+def render_paletas_ou_cameras(
+    selecao,                  # "cam" ou lista de paleta_ids (str)
+    render_width=2500,
+    render_height=2500,
+    giro=False,
+    giro_angulos=(135, 225),  # sequência absoluta (em graus) após o 0
+    use_cursor_pivot=USE_CURSOR_PIVOT_DEFAULT
+):
+    scene = bpy.context.scene
+
+    # Objetos-alvo para giro: todos os MESH, exceto os da lista de exclusão
+    objetos_alvo = [
+        o for o in bpy.data.objects
+        if o.type == 'MESH' and o.name not in EXCLUDE_ROTATION_NAMES
+    ]
+    if not objetos_alvo:
+        print("⚠️ Nenhum objeto MESH elegível para girar (todos excluídos?).")
+        return
+
+    if not cameras:
+        print("⚠️ Nenhuma câmera encontrada com prefixo 'Cam'.")
+        return
+
+    # ======= MODO CAM (ignora paletas) =======
+    if selecao == "cam":
+        out_dir = os.path.join(output_base_folder, "Cameras")
+        os.makedirs(out_dir, exist_ok=True)
+
+        for cam in cameras:
+            base_name = f"CamOnly_{cam.name}"
+            if not giro:
+                rotacionar_e_renderizar(scene, objetos_alvo, cam, None, base_name, [], render_width, render_height, use_cursor_pivot=use_cursor_pivot)
+            else:
+                rotacionar_e_renderizar(scene, objetos_alvo, cam, None, base_name, list(giro_angulos), render_width, render_height, use_cursor_pivot=use_cursor_pivot)
+
+            for arquivo in os.listdir(render_path_temp):
+                if arquivo.startswith(base_name) and arquivo.lower().endswith((".png", ".jpg", ".jpeg")):
+                    src = os.path.join(render_path_temp, arquivo)
+                    redimensionar_para_1000(src, out_dir)
+
+        print("✅ Render de câmeras concluído.")
+        return
+
+    # ======= MODO PALETAS =======
+    if isinstance(selecao, (list, tuple)):
+        selecao_ord = sorted(selecao, key=lambda x: int(x))
+    else:
+        selecao_ord = [str(selecao)]
+
+    total_renderizadas = 0
+
+    for paleta_id in selecao_ord:
+        if paleta_id not in paletas:
+            print(f"⚠️ Paleta {paleta_id} não encontrada. Pulando.")
+            continue
+
+        aplicar_materiais_da_paleta(paleta_id)
+
+        for cam in cameras:
+            base_name = f"Paleta{paleta_id}_{cam.name}"
+            if not giro:
+                rotacionar_e_renderizar(scene, objetos_alvo, cam, paleta_id, base_name, [], render_width, render_height, use_cursor_pivot=use_cursor_pivot)
+            else:
+                rotacionar_e_renderizar(scene, objetos_alvo, cam, paleta_id, base_name, list(giro_angulos), render_width, render_height, use_cursor_pivot=use_cursor_pivot)
+
+        cores = nomes_cores.get(paleta_id, [])
+        nome_pasta = "Paleta - " + "_".join(cores) if cores else f"Paleta - {paleta_id}"
+        nome_pasta = sanitizar_nome_pasta(nome_pasta)
+        out_dir = os.path.join(output_base_folder, nome_pasta)
+        os.makedirs(out_dir, exist_ok=True)
+
+        for arquivo in os.listdir(render_path_temp):
+            if arquivo.startswith(f"Paleta{paleta_id}_") and arquivo.lower().endswith((".png", ".jpg", ".jpeg")):
+                src = os.path.join(render_path_temp, arquivo)
+                redimensionar_para_1000(src, out_dir)
+
+        total_renderizadas += 1
+
+    print(f"Info: {total_renderizadas} paleta(s) processada(s). Total disponível: {len(paletas)}")
+
+# =========================
+# FLUXO TERMINAL (background)
+# =========================
+def fluxo_terminal():
+    exibir_paletas_encontradas()
+    entrada = input("Digite paleta(s) (ex: 2 | 1-4 | 1,3,5) ou 'cam': ").strip()
+    selecao = interpretar_lista_ou_intervalo(entrada)
+
+    res_in = input("Digite a resolução de renderização (ex: 2500x2500): ").strip()
+    res_x, res_y = parse_resolucao(res_in, default=(2500, 2500))
+
+    giro_in = input("Ativar giro automático? (sim/não | yes/no | true/false): ").strip()
+    giro = interpretar_bool(giro_in)
+
+    cursor_in = input("Usar 3D Cursor como pivô? (sim/não | yes/no | true/false) [padrão: sim]: ").strip()
+    use_cursor_pivot = interpretar_bool(cursor_in) if cursor_in else True
+
+    render_paletas_ou_cameras(
+        selecao=selecao,
+        render_width=res_x,
+        render_height=res_y,
+        giro=giro,
+        giro_angulos=(135, 225),  # ajuste aqui os ângulos, se quiser
+        use_cursor_pivot=use_cursor_pivot
+    )
+
+# =========================
+# BLENDER UI (popup)
+# =========================
+import bpy.props
+from bpy.types import Operator
+
+class RENDER_OT_paletas_popup(Operator):
+    bl_idname = "render.paletas_popup"
+    bl_label = "Renderizar Paletas/Câmeras"
+
+    input_text: bpy.props.StringProperty(
+        name="Paletas (ex: 3 | 1-6 | 1,3,5 | cam)"
+    )
+    res_x: bpy.props.IntProperty(
+        name="Largura",
+        default=2500, min=1
+    )
+    res_y: bpy.props.IntProperty(
+        name="Altura",
+        default=2500, min=1
+    )
+    giro: bpy.props.BoolProperty(
+        name="Ativar giro automático (0°, 135°, 225°)?",
+        default=False
+    )
+    use_cursor_pivot: bpy.props.BoolProperty(
+        name="Girar em torno do 3D Cursor (Z global)",
+        default=USE_CURSOR_PIVOT_DEFAULT
+    )
+
+    def execute(self, context):
+        selecao = interpretar_lista_ou_intervalo(self.input_text)
+        render_paletas_ou_cameras(
+            selecao=selecao,
+            render_width=self.res_x,
+            render_height=self.res_y,
+            giro=self.giro,
+            giro_angulos=(135, 225),
+            use_cursor_pivot=self.use_cursor_pivot
+        )
+        self.report({'INFO'}, "Render finalizado.")
+        return {'FINISHED'}
+
+    def invoke(self, context, event):
+        exibir_paletas_encontradas()
+        return context.window_manager.invoke_props_dialog(self)
+
+def register():
+    bpy.utils.register_class(RENDER_OT_paletas_popup)
+
+def unregister():
+    bpy.utils.unregister_class(RENDER_OT_paletas_popup)
+
+if __name__ == "__main__":
+    if bpy.app.background:
+        fluxo_terminal()
+    else:
+        register()
+        bpy.ops.render.paletas_popup('INVOKE_DEFAULT')
